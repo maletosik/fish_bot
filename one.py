@@ -36,7 +36,7 @@ import pyautogui
 CURRENT_VERSION = "4.2.0"
 
 # Укажи репозиторий в формате "owner/repo"
-GITHUB_REPO = "maletik/fish_bot"  # TODO: замените на ваш, например "myteam/autoclicker"
+GITHUB_REPO = "maletosik/fish_bot"  # TODO: замените на ваш, например "myteam/autoclicker"
 
 # Если знаешь точное имя .exe в релизе — укажи его. Иначе оставь None — возьмется первый .exe
 ASSET_EXE_NAME: Optional[str] = None  # например: "autoclicker.exe"
@@ -170,7 +170,7 @@ def ensure_temp_workspace() -> None:
         try:
             shutil.copy2(ORIG_CONFIG_FILE, TEMP_CONFIG_FILE)
         except Exception as e:
-            print(f"[temp] не удалось скопировать config.json: {e}")
+            print(f"[temp] не удалось скопировать config {e}")
 
     if ORIG_ROI_FILE.exists() and not TEMP_ROI_FILE.exists():
         try:
@@ -178,10 +178,6 @@ def ensure_temp_workspace() -> None:
         except Exception as e:
             print(f"[temp] не удалось скопировать roi.json: {e}")
 
-    print(f"[temp] рабочая папка: {TEMP_BASE}")
-    print(f"[temp] шаблоны:       {TEMP_TEMPLATES_DIR}")
-    print(f"[temp] config.json:   {TEMP_CONFIG_FILE}{' (нет)' if not TEMP_CONFIG_FILE.exists() else ''}")
-    print(f"[temp] roi.json:      {TEMP_ROI_FILE}{' (нет)' if not TEMP_ROI_FILE.exists() else ''}")
 
 # Инициализация временной папки
 ensure_temp_workspace()
