@@ -2,27 +2,12 @@
 # coding: utf-8
 """
 Автокликер с меню, логированием, динамическим ROI и фоновым многокадровым монитором NOT-шаблонов.
-
-НОВОЕ:
-  • Все шаблоны и JSON-файлы используются из ВРЕМЕННОЙ папки:
-        %TEMP%/autoclicker_workspace   (Windows)
-        /tmp/autoclicker_workspace     (Linux/macOS)
-    При первом запуске скрипт копирует туда найденные ./templates/*.png, ./config.json, ./roi.json.
-    Дальнейшая работа — ТОЛЬКО с файлами в этой временной папке (оригиналы не трогаются).
-
-ЧТО УМЕЕТ:
-  • Основной цикл: mouse → ROI → krk → 1 клик → пауза → снова mouse → 7 кликов.
-  • Динамический ROI вокруг mouse (или статический из roi.json).
-  • Фоновый монитор NOT-шаблонов (по всему экрану) с требованием N подряд кадров ≥ not_threshold.
-    - При срабатывании НЕТ всплывающих окон: итерация тихо перезапускается (лог/консольный текст).
-  • Тесты: мониторинг mouse; KRK в ROI + подсветка NOT.
-
-ЧЕГО НЕТ:
-  • НЕТ автопилота по миникарте.
++ Автообновление .exe с GitHub Releases.
 
 Зависимости:
     pip install opencv-python mss numpy pyautogui keyboard
 """
+
 import atexit
 import signal
 import random
@@ -34,15 +19,34 @@ import threading
 import shutil
 import tempfile
 import os
+import subprocess
 from pathlib import Path
-from typing import Tuple, Optional, Dict, Any
+from typing import Tuple, Optional, Dict, Any, List
+from urllib import request, error as urlerror
+import platform
+from fnmatch import fnmatch
 
 import cv2
 import numpy as np
 from mss import mss
 import pyautogui
-import platform
-from fnmatch import fnmatch
+
+# -------------------- ВЕРСИЯ / GITHUB --------------------
+# Текущая версия приложения (обновляй при релизах)
+CURRENT_VERSION = "4.2.0"
+
+# Укажи репозиторий в формате "owner/repo"
+GITHUB_REPO = "maletik/fish_bot"  # TODO: замените на ваш, например "myteam/autoclicker"
+
+# Если знаешь точное имя .exe в релизе — укажи его. Иначе оставь None — возьмется первый .exe
+ASSET_EXE_NAME: Optional[str] = None  # например: "autoclicker.exe"
+
+# Таймауты сети для обновлений
+HTTP_TIMEOUT = 30
+
+# Флаг, чтобы не чистить TEMP при самих обновлениях
+_SKIP_TEMP_CLEANUP = False
+
 # --- РЯДОМ С ИМПОРТАМИ ---
 def _get_app_root() -> Path:
     """
@@ -51,7 +55,7 @@ def _get_app_root() -> Path:
       - для .exe (PyInstaller): временная распаковка (_MEIPASS)
     """
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        return Path(sys._MEIPASS)  # папка, куда PyInstaller распаковал встроенные ресурсы
+        return Path(sys._MEIPASS)
     return Path.cwd()
 
 # --- глобальные клавиши (Space) ---
@@ -76,20 +80,18 @@ if _IS_WINDOWS:
 pyautogui.FAILSAFE = True
 
 # ---------- Временное рабочее место ----------
-# ---------- Временное рабочее место ----------
-ORIG_ROOT = _get_app_root()              # <-- было: Path.cwd()
+ORIG_ROOT = _get_app_root()
 ORIG_TEMPLATES_DIR = ORIG_ROOT / "templates"
 ORIG_CONFIG_FILE   = ORIG_ROOT / "config.json"
 ORIG_ROI_FILE      = ORIG_ROOT / "roi.json"
-
 
 TEMP_BASE = Path(tempfile.gettempdir()) / "autoclicker_workspace"
 TEMP_TEMPLATES_DIR = TEMP_BASE / "templates"
 TEMP_CONFIG_FILE = TEMP_BASE / "config.json"
 TEMP_ROI_FILE = TEMP_BASE / "roi.json"
+
 def _close_logging_handlers():
     try:
-        # Закрыть все хендлеры логгера, чтобы Windows отпустил файл лога
         for h in list(LOGGER.handlers):
             try:
                 h.flush()
@@ -102,16 +104,12 @@ def _close_logging_handlers():
             LOGGER.removeHandler(h)
     except Exception:
         pass
-    # Полное выключение подсистемы логирования (на всякий случай)
     try:
         logging.shutdown()
     except Exception:
         pass
 
 def _safe_rmtree(path: Path, retries: int = 5, delay: float = 0.2) -> bool:
-    """
-    Пытается удалить папку с несколькими повторами (Windows может держать файл логов).
-    """
     for _ in range(retries):
         try:
             if path.exists():
@@ -119,7 +117,6 @@ def _safe_rmtree(path: Path, retries: int = 5, delay: float = 0.2) -> bool:
             return True
         except Exception:
             time.sleep(delay)
-    # Последняя попытка — максимально терпимая
     try:
         shutil.rmtree(path, ignore_errors=True)
         return True
@@ -127,13 +124,13 @@ def _safe_rmtree(path: Path, retries: int = 5, delay: float = 0.2) -> bool:
         return False
 
 def cleanup_temp_workspace():
-    """
-    Закрывает логирование и удаляет TEMP-папку autoclicker_workspace.
-    Вызывается при штатном выходе, Ctrl+C, SIGTERM и т.п.
-    """
+    global _SKIP_TEMP_CLEANUP
     try:
         print(f"[temp] очищаю: {TEMP_BASE}")
         _close_logging_handlers()
+        if _SKIP_TEMP_CLEANUP:
+            print("[temp] пропускаю удаление рабочей папки (идёт обновление)")
+            return
         ok = _safe_rmtree(TEMP_BASE)
         if ok:
             print("[temp] временная папка удалена")
@@ -141,12 +138,8 @@ def cleanup_temp_workspace():
             print("[temp] не удалось удалить временную папку (возможно, занята другим процессом)")
     except Exception as e:
         print(f"[temp] ошибка при удалении временной папки: {e}")
+
 def _sync_tree(src: Path, dst: Path, patterns: Optional[Tuple[str, ...]] = None) -> None:
-    """
-    Рекурсивно копирует дерево src -> dst, создавая подпапки.
-    patterns = None  → копировать все файлы
-    patterns = ('*.png','*.jpg') → копировать только подходящее
-    """
     if not src.exists():
         return
     for root, dirs, files in os.walk(src):
@@ -163,21 +156,14 @@ def _sync_tree(src: Path, dst: Path, patterns: Optional[Tuple[str, ...]] = None)
                     shutil.copy2(s, d)
                 except Exception as e:
                     print(f"[temp] не удалось скопировать {s} -> {d}: {e}")
+
 def ensure_temp_workspace() -> None:
-    """
-    Создаёт временное рабочее место и первый раз копирует туда:
-      - ./templates/*.png (если есть)
-      - ./config.json, ./roi.json (если есть)
-    Если файлы уже есть в temp — не перезаписывает.
-    """
     TEMP_BASE.mkdir(parents=True, exist_ok=True)
     TEMP_TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Копирование шаблонов
-        # Копирование шаблонов (РЕКУРСИВНО, все файлы png/jpg)
+    # Копирование шаблонов (рекурсивно, все файлы)
     if ORIG_TEMPLATES_DIR.exists():
         _sync_tree(ORIG_TEMPLATES_DIR, TEMP_TEMPLATES_DIR, patterns=None)
-
 
     # Копирование config.json / roi.json
     if ORIG_CONFIG_FILE.exists() and not TEMP_CONFIG_FILE.exists():
@@ -192,24 +178,21 @@ def ensure_temp_workspace() -> None:
         except Exception as e:
             print(f"[temp] не удалось скопировать roi.json: {e}")
 
-    # Подсказка пути рабочей области
     print(f"[temp] рабочая папка: {TEMP_BASE}")
     print(f"[temp] шаблоны:       {TEMP_TEMPLATES_DIR}")
     print(f"[temp] config.json:   {TEMP_CONFIG_FILE}{' (нет)' if not TEMP_CONFIG_FILE.exists() else ''}")
     print(f"[temp] roi.json:      {TEMP_ROI_FILE}{' (нет)' if not TEMP_ROI_FILE.exists() else ''}")
 
-# Инициализируем временную рабочую папку сразу на старте
+# Инициализация временной папки
 ensure_temp_workspace()
 # Авто-очистка TEMP при завершении процесса
 atexit.register(cleanup_temp_workspace)
 
-# Поймаем сигналы, чтобы успеть почиститься
+# Перехват сигналов — для корректной очистки
 def _signal_handler(signum, frame):
-    # Вызов atexit-очистки гарантируется, но на всякий вызовем явно
     try:
         cleanup_temp_workspace()
     finally:
-        # Немедленное завершение после очистки
         os._exit(0)
 
 for _sig in ("SIGINT", "SIGTERM", "SIGBREAK"):
@@ -231,30 +214,19 @@ NOT2_FILE = TEMPLATES_DIR / "not2.png"
 
 # ---------- Конфиг по умолчанию ----------
 DEFAULT_CONFIG: Dict[str, Any] = {
-    # Поиск/совпадение
     "match_threshold": 0.75,
     "search_timeout": 120.0,
     "search_interval": 0.05,
-
-    # Динамический ROI
     "roi_dynamic": True,
     "roi_margin": 100,
-
-    # Клики/задержки
     "delay_after_single_click": 40.0,
     "click_delay_between": 0.12,
-
-    # Монитор NOT (фон)
     "not_enabled": True,
     "not_threshold": 0.75,
     "not_consecutive_frames": 3,
     "not_search_interval": 0.08,
     "not_cooldown_sec": 2.0,
-
-    # Режим вывода
     "console_mode": "guide",   # dev | guide
-
-    # Логи
     "enable_logging": True,
     "log_file": str(TEMP_BASE / "autoclicker.log"),
     "log_level": "INFO",
@@ -266,9 +238,9 @@ LOGGER = logging.getLogger("autoclicker")
 class RestartCycle(Exception):
     pass
 
-# Глобальный флаг, который ставит NOT-сторож
+# Глобальный флаг от NOT-сторожа
 _NOT_ALERT_EVENT = threading.Event()
-_NOT_ALERT_TEXT = ""   # сообщение последнего NOT-срабатывания
+_NOT_ALERT_TEXT = ""
 
 # ---------- Горячая клавиша (Space) + фоновый флаг ----------
 def _space_pressed() -> bool:
@@ -308,7 +280,6 @@ def setup_logging(cfg: Dict[str, Any]) -> None:
     LOGGER.handlers.clear()
     LOGGER.setLevel(logging.DEBUG)
     if cfg.get("enable_logging", True):
-        # Лог файл всегда во временной папке
         log_file = cfg.get("log_file", str(TEMP_BASE / "autoclicker.log"))
         if not os.path.isabs(log_file):
             log_file = str((TEMP_BASE / log_file).resolve())
@@ -328,10 +299,6 @@ def setup_logging(cfg: Dict[str, Any]) -> None:
 
 # ---------- Конфиг ----------
 def load_config() -> Dict[str, Any]:
-    """
-    Загружает TEMP config.json, накладывает поверх DEFAULT_CONFIG,
-    нормализует значения. Если файла нет — создаёт его с дефолтом.
-    """
     def _deep_update(dst: dict, src: dict):
         for k, v in src.items():
             if isinstance(v, dict) and isinstance(dst.get(k), dict):
@@ -355,14 +322,12 @@ def load_config() -> Dict[str, Any]:
         except Exception as e:
             print(f"[config] не удалось прочитать {CONFIG_FILE}: {e}. Использую значения по умолчанию.")
     else:
-        # создаём дефолт в TEMP
         try:
             CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
             print(f"[config] создан дефолтный {CONFIG_FILE}")
         except Exception as e:
             print(f"[config] не удалось создать {CONFIG_FILE}: {e}")
 
-    # Нормализация
     cfg["match_threshold"] = _clamp01(cfg.get("match_threshold", 0.75))
     cfg["not_threshold"]   = _clamp01(cfg.get("not_threshold", 0.75))
 
@@ -389,7 +354,6 @@ def load_config() -> Dict[str, Any]:
     lvl = str(cfg.get("log_level","INFO")).upper()
     cfg["log_level"] = "DEBUG" if lvl == "DEBUG" else "INFO"
 
-    # гарантируем, что путь к логу — внутри TEMP
     lf = cfg.get("log_file", str(TEMP_BASE / "autoclicker.log"))
     if not os.path.isabs(lf):
         lf = str((TEMP_BASE / lf).resolve())
@@ -403,7 +367,6 @@ def save_config(cfg: Dict[str, Any]) -> None:
 
 # ---------- ScreenGrabber ----------
 class ScreenGrabber:
-    """Контекст mss. Автояркость отключена."""
     def __init__(self, cfg: Dict[str, Any]) -> None:
         self._sct = mss()
         self.mon = self._sct.monitors[1]
@@ -590,11 +553,6 @@ def click_at_center(clicks: int = 1, interval_between: float = 0.1):
 
 # ---------- Фоновый сторож NOT (многокадровый) ----------
 class NotWatcher:
-    """
-    Отдельный поток, НЕ делит ScreenGrabber с основным циклом.
-    Требует N подряд кадров ≥ not_threshold для срабатывания.
-    После срабатывания — ТОЛЬКО ставит _NOT_ALERT_EVENT и уходит в cooldown.
-    """
     def __init__(self, cfg: Dict[str, Any], tpl_not1: Optional[np.ndarray], tpl_not2: Optional[np.ndarray]):
         self.enabled = bool(cfg.get("not_enabled", True))
         self.thr = float(cfg.get("not_threshold", cfg.get("match_threshold", 0.75)))
@@ -713,7 +671,6 @@ def run_main_loop(cfg: Dict[str, Any]):
     try:
         while True:
             try:
-                # 1) поиск mouse по экрану
                 anim1 = ConsoleAnimator("поиск индикатора заброса") if is_guide else None
                 found1 = find_template_on_screen(
                     grabber, template=tpl1, threshold=thr,
@@ -725,7 +682,6 @@ def run_main_loop(cfg: Dict[str, Any]):
                     LOGGER.info("Template1 not found; restarting.")
                     continue
 
-                # 2) ROI
                 if roi_dynamic:
                     roi = expand_rect_around_mouse(found1, margin, screen_w, screen_h)
                     LOGGER.debug(f"Dynamic ROI: {roi} (margin={margin})")
@@ -736,7 +692,6 @@ def run_main_loop(cfg: Dict[str, Any]):
                     if not is_guide:
                         print(f"[roi] статический: left={roi[0]} top={roi[1]} w={roi[2]} h={roi[3]}")
 
-                # 3) krk в ROI — фаза «заброса»
                 anim_cast = ConsoleAnimator("поиск индикатора заброса") if is_guide else None
                 found_krk = find_template_in_roi(
                     grabber, roi=roi, template=tpl_krk,
@@ -748,22 +703,18 @@ def run_main_loop(cfg: Dict[str, Any]):
                     LOGGER.info("KRK not found in ROI; restarting cycle.")
                     continue
 
-                # маленькая случайная задержка перед кликом (анти-ритуальность)
                 time.sleep(random.uniform(0.1, 0.5))
 
-                # 4) 1 клик по krk
                 if not is_guide:
                     print("[click] клик по krk")
                 click_at_center(clicks=1, interval_between=0)
                 if is_guide:
                     print("заброс выполнен")
 
-                # 5) пауза
                 if not is_guide:
                     print(f"[wait] пауза {cfg['delay_after_single_click']:.2f}с…")
                 _sleep_with_hotkey(cfg["delay_after_single_click"])
 
-                # 6) снова mouse → 7 кликов (подсечка)
                 anim2 = ConsoleAnimator("поиск индикатора подсечки") if is_guide else None
                 found1_b = find_template_on_screen(
                     grabber, template=tpl1, threshold=thr,
@@ -783,7 +734,6 @@ def run_main_loop(cfg: Dict[str, Any]):
                 _sleep_with_hotkey(0.2)
 
             except RestartCycle:
-                # Тихо перезапускаем итерацию (без автопилота)
                 txt = _NOT_ALERT_TEXT
                 globals()['_NOT_ALERT_TEXT'] = ""
                 if txt:
@@ -886,7 +836,6 @@ def test_templates(cfg: Dict[str, Any]):
                             continue
                         l,t,w,h = static_roi
 
-                    # KRK в ROI
                     roi_img = full[t:t+h, l:l+w].copy()
                     roi_gray = cv2.cvtColor(roi_img, cv2.COLOR_BGR2GRAY)
                     score_k, loc_k, _ = _match_template(roi_gray, tpl_krk_gray)
@@ -894,7 +843,6 @@ def test_templates(cfg: Dict[str, Any]):
                     kh, kw = tpl_krk_gray.shape[:2]
                     cv2.rectangle(full, (l+loc_k[0], t+loc_k[1]), (l+loc_k[0]+kw, t+loc_k[1]+kh), colk, 2)
 
-                    # NOT по всему экрану — только подсветка/подпись
                     txt_not = []
                     if tpl_not1_gray is not None:
                         score_n1, loc_n1, _ = _match_template(frame_gray, tpl_not1_gray)
@@ -930,6 +878,193 @@ def test_templates(cfg: Dict[str, Any]):
     else:
         print("Неверный выбор.")
     grabber.close()
+
+# =========================================================
+#                  А В Т О О Б Н О В Л Е Н И Е
+# =========================================================
+
+def _parse_semver(v: str) -> Tuple[int,int,int]:
+    """
+    Простейший разбор семантической версии "X.Y.Z".
+    Игнорируем префикс 'v' и постфиксы.
+    """
+    v = v.strip()
+    if v.lower().startswith("v"):
+        v = v[1:]
+    parts = "".join([c if (c.isdigit() or c=='.') else ' ' for c in v]).split()
+    nums = parts[0].split(".") if parts else ["0","0","0"]
+    a = int(nums[0]) if len(nums)>0 and nums[0].isdigit() else 0
+    b = int(nums[1]) if len(nums)>1 and nums[1].isdigit() else 0
+    c = int(nums[2]) if len(nums)>2 and nums[2].isdigit() else 0
+    return a,b,c
+
+def _is_newer(ver_remote: str, ver_local: str) -> bool:
+    return _parse_semver(ver_remote) > _parse_semver(ver_local)
+
+def _http_json(url: str) -> dict:
+    req = request.Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "autoclicker-updater",
+    })
+    with request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        data = resp.read()
+        return json.loads(data.decode("utf-8", errors="replace"))
+
+def _download_file(url: str, dst: Path):
+    req = request.Request(url, headers={
+        "Accept": "application/octet-stream",
+        "User-Agent": "autoclicker-updater",
+    })
+    with request.urlopen(req, timeout=HTTP_TIMEOUT) as resp, open(dst, "wb") as f:
+        shutil.copyfileobj(resp, f)
+
+def _get_latest_release(repo: str) -> Optional[dict]:
+    try:
+        data = _http_json(f"https://api.github.com/repos/{repo}/releases/latest")
+        return data
+    except urlerror.HTTPError as e:
+        print(f"[update] HTTP error: {e}")
+    except Exception as e:
+        print(f"[update] Ошибка сети: {e}")
+    return None
+
+def _pick_exe_asset(assets: List[dict]) -> Optional[dict]:
+    # если задано точное имя — ищем его
+    if ASSET_EXE_NAME:
+        for a in assets:
+            if str(a.get("name","")).lower() == ASSET_EXE_NAME.lower():
+                return a
+    # иначе — берем первый .exe
+    for a in assets:
+        name = str(a.get("name","")).lower()
+        if name.endswith(".exe"):
+            return a
+    return None
+
+def _current_executable_path() -> Optional[Path]:
+    """
+    Возвращает путь к .exe если программа запущена из PyInstaller.
+    Для .py — None (обновлять нечего).
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable)
+    return None
+
+def _write_update_batch(old_exe: Path, new_exe: Path) -> Path:
+    """
+    Создает .bat, который после завершения текущего процесса:
+      - заменит старый exe новым
+      - запустит обновленный exe
+      - удалит себя
+    """
+    bat_path = Path(tempfile.gettempdir()) / f"autoclicker_upd_{int(time.time())}.bat"
+    oldq = str(old_exe)
+    newq = str(new_exe)
+    bat = f"""@echo off
+setlocal enableextensions
+echo Updating...
+REM Ждём, пока процесс отпустит файл
+ping 127.0.0.1 -n 2 >nul
+
+REM Переименование старого в .old (на всякий случай)
+if exist "{oldq}" (
+  move /Y "{oldq}" "{oldq}.old" >nul
+)
+
+REM Копируем новый на место
+copy /Y "{newq}" "{oldq}" >nul
+
+REM Запуск обновлённой версии
+start "" "{oldq}"
+
+REM Удаляем временный новый файл и .old
+del /F /Q "{newq}" >nul
+if exist "{oldq}.old" del /F /Q "{oldq}.old" >nul
+
+REM Удаляем сам батник
+del "%~f0"
+"""
+    bat_path.write_text(bat, encoding="utf-8", newline="\r\n")
+    return bat_path
+
+def run_update_from_github():
+    """
+    Основной сценарий обновления:
+      - работает ТОЛЬКО для .exe (PyInstaller)
+      - тянет releases/latest, сверяет версию, скачивает .exe-актив
+      - создаёт .bat и завершает текущий процесс (батник делает замену и перезапуск)
+    """
+    exe_path = _current_executable_path()
+    if not exe_path:
+        print("[update] Обновление поддерживается только для .exe сборки (PyInstaller).")
+        return
+
+    if GITHUB_REPO == "owner/repo":
+        print("[update] Сначала укажите ваш репозиторий в переменной GITHUB_REPO (формат owner/repo).")
+        return
+
+    rel = _get_latest_release(GITHUB_REPO)
+    if not rel:
+        print("[update] Не удалось получить информацию о релизе.")
+        return
+
+    tag = str(rel.get("tag_name","")).strip()
+    if not tag:
+        print("[update] В релизе нет tag_name.")
+        return
+
+    if not _is_newer(tag, CURRENT_VERSION):
+        print(f"[update] Актуальная версия уже установлена ({CURRENT_VERSION}). Последний релиз: {tag}.")
+        return
+
+    assets = rel.get("assets", [])
+    asset = _pick_exe_asset(assets)
+    if not asset:
+        print("[update] Не найден .exe среди ассетов последнего релиза.")
+        return
+
+    url = asset.get("browser_download_url")
+    name = asset.get("name","autoclicker_update.exe")
+    if not url:
+        print("[update] У ассета нет browser_download_url.")
+        return
+
+    # Скачиваем во временный файл НЕ в нашу рабочую TEMP-папку
+    dst = Path(tempfile.gettempdir()) / f"{int(time.time())}_{name}"
+    print(f"[update] Скачиваю {name} …")
+    try:
+        _download_file(url, dst)
+    except Exception as e:
+        print(f"[update] Ошибка скачивания: {e}")
+        if dst.exists():
+            try: dst.unlink()
+            except Exception: pass
+        return
+    print(f"[update] Загружено: {dst}")
+
+    # Готовим батник
+    bat = _write_update_batch(exe_path, dst)
+    print(f"[update] Подготовлен скрипт обновления: {bat}")
+
+    # Сигналим очистке TEMP, что мы обновляемся — не удалять рабочую папку
+    global _SKIP_TEMP_CLEANUP
+    _SKIP_TEMP_CLEANUP = True
+
+    # Запускаем батник и выходим
+    print("[update] Перезапуск для завершения обновления…")
+    try:
+        subprocess.Popen(['cmd', '/c', str(bat)], close_fds=True, creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+    except Exception as e:
+        print(f"[update] Не удалось запустить обновление: {e}")
+        _SKIP_TEMP_CLEANUP = False
+        return
+
+    # Корректно завершаем текущий процесс
+    try:
+        _close_logging_handlers()
+    except Exception:
+        pass
+    sys.exit(0)
 
 # ---------- Промпты/меню ----------
 def prompt_float(name: str, current: float, min_val: Optional[float], max_val: Optional[float]) -> float:
@@ -1010,7 +1145,6 @@ def show_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
         print("  Допустимые значения: dev или guide")
 
     new_cfg["enable_logging"]           = prompt_bool("enable_logging", cfg["enable_logging"])
-    # путь к логу фиксируем внутри TEMP
     lf = prompt_str("log_file (имя файла, будет в TEMP)", Path(cfg["log_file"]).name)
     new_cfg["log_file"] = str((TEMP_BASE / lf).resolve())
     level = prompt_str("log_level (INFO/DEBUG)", cfg["log_level"]).upper()
@@ -1022,6 +1156,7 @@ def show_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
 def menu():
     cfg = load_config()
     setup_logging(cfg)
+    print(f"\nВерсия приложения: {CURRENT_VERSION}")
     while True:
         print("\n=== Меню ===")
         print("1. Основной цикл (mouse → ROI → krk → клики)")
@@ -1029,7 +1164,8 @@ def menu():
         print("3. Выход")
         print("4. Настройки")
         print("5. Тест поиска/шаблонов (mouse / KRK+NOT)")
-        choice = input("Ваш выбор (1/2/3/4/5): ").strip()
+        print("6. Проверить и обновить с GitHub")
+        choice = input("Ваш выбор (1/2/3/4/5/6): ").strip()
 
         if choice == "1":
             run_main_loop(cfg)
@@ -1063,8 +1199,10 @@ def menu():
             setup_logging(cfg)
         elif choice == "5":
             test_templates(cfg)
+        elif choice == "6":
+            run_update_from_github()
         else:
-            print("Неверный выбор. Введите 1, 2, 3, 4 или 5.")
+            print("Неверный выбор. Введите 1, 2, 3, 4, 5 или 6.")
 
 # ---------- Точка входа ----------
 if __name__ == "__main__":
